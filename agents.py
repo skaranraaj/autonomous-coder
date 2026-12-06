@@ -8,6 +8,10 @@ from typing import Optional, cast
 from pydantic import ValidationError
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_groq import ChatGroq
+try:
+    from langchain_anthropic import ChatAnthropic
+except Exception:
+    ChatAnthropic = None
 
 import store
 
@@ -15,18 +19,27 @@ import store
 
 import time
 
-def _make_llm(model: str) -> ChatGroq:
+def _make_llm(model: str):
+    """Provider-aware client builder. Claude models (name starts with 'claude')
+    go through Anthropic — reliable structured output, no Groq model-deprecation
+    churn — everything else through Groq. Groq's free tier retired the Llama
+    models this pipeline was built on and the surviving gpt-oss models can't do
+    tool-call structured output, which is why the reviewer step hung."""
+    if model.startswith("claude"):
+        if ChatAnthropic is None:
+            raise RuntimeError("langchain-anthropic not installed "
+                               "(pip install langchain-anthropic)")
+        return ChatAnthropic(model=model, temperature=0, max_tokens=8000,
+                             api_key=os.getenv("ANTHROPIC_API_KEY"))
     return ChatGroq(model=model, temperature=0,
                     api_key=os.getenv("GROQ_API_KEY"))
 
-# Per-model daily token limits — verified from console.groq.com May 2026
+# Per-model daily token limits. gpt-oss-120b / gpt-oss-20b are Groq's current
+# production models; the older llama/qwen/kimi/scout models were deprecated and
+# shut down by Groq in 2026, which is why they returned 404.
 MODEL_DAILY_LIMITS = {
-    "llama-3.3-70b-versatile":                   100_000,
     "openai/gpt-oss-120b":                        200_000,
     "openai/gpt-oss-20b":                         200_000,
-    "qwen/qwen3-32b":                             500_000,
-    "meta-llama/llama-4-scout-17b-16e-instruct":  500_000,
-    "llama-3.1-8b-instant":                       500_000,
 }
 
 THRESHOLD = 0.98  # proactive switch at 98% daily usage
@@ -37,10 +50,22 @@ class FallbackLLM:
     errors, and proactive switching at 98% of daily token limit."""
 
     def __init__(self, models: list):
-        self.models       = models
-        self.clients      = [_make_llm(m) for m in models]
+        # Build clients defensively: if one can't be constructed (e.g. a Claude
+        # model when langchain-anthropic isn't installed), skip it and keep the
+        # rest, rather than crashing the whole module at import.
+        built, clients = [], []
+        for m in models:
+            try:
+                clients.append(_make_llm(m))
+                built.append(m)
+            except Exception as e:
+                print(f"[llm] skipping {m}: {str(e)[:100]}")
+        if not clients:
+            raise RuntimeError(f"No usable LLM clients for {models}")
+        self.models       = built
+        self.clients      = clients
         self._idx         = 0
-        self._tokens_used = {m: 0 for m in models}
+        self._tokens_used = {m: 0 for m in built}
 
     def _current(self): return self.clients[self._idx]
     def _model_name(self): return self.models[self._idx]
@@ -102,9 +127,16 @@ class FallbackLLM:
             pass
 
     def _should_fallback(self, err_str: str) -> bool:
-        return any(k in err_str for k in [
+        s = err_str.lower()
+        return any(k in s for k in [
             "429", "rate_limit", "quota", "exceeded",
             "decommissioned", "model_decommissioned", "no longer supported",
+            # Model unavailable / renamed / not on this account (Groq 404
+            # model_not_found): switch to the next model instead of retrying a
+            # dead one. Without this, a deprecated model name fails the whole
+            # agent instead of falling through to a current model in the list.
+            "model_not_found", "does not exist", "do not have access",
+            "model_not_active", "not found",
         ])
 
     def invoke(self, messages, **kwargs):
@@ -136,10 +168,19 @@ class _FallbackStructured:
 
     def invoke(self, messages, **kwargs):
         for _ in range(len(self.parent.clients)):
+            client = self.parent._current()
             try:
-                return self.parent._current() \
-                           .with_structured_output(self.schema) \
-                           .invoke(messages, **kwargs)
+                # Groq's gpt-oss models FAIL the default tool-calling structured
+                # output ("Failed to parse tool call arguments as JSON"). Groq's
+                # native json_schema mode is reliable for them. Fall back to the
+                # default method only if the installed langchain-groq is too old to
+                # accept the `method` kwarg.
+                try:
+                    structured = client.with_structured_output(
+                        self.schema, method="json_schema")
+                except TypeError:
+                    structured = client.with_structured_output(self.schema)
+                return structured.invoke(messages, **kwargs)
             except Exception as e:
                 if self.parent._should_fallback(str(e)):
                     print(f"[llm] Structured fallback from {self.parent._model_name()}: {str(e)[:80]}")
@@ -150,40 +191,34 @@ class _FallbackStructured:
         raise Exception("All models exhausted for structured output")
 
 
+# Model groups — Groq's current production models only. The older llama/qwen/
+# kimi/scout models this pipeline used were deprecated and shut down by Groq in
+# 2026 (they returned 404), with gpt-oss-120b as the recommended replacement.
+# Structured output on these models goes through json_schema mode (see
+# _FallbackStructured), not the tool-calling default they can't parse.
+
 # Group 1 — Architect + Supervisor
 llm = FallbackLLM([
-    "llama-3.3-70b-versatile",                   # 100K/day
-    "openai/gpt-oss-120b",                        # 200K/day
-    "openai/gpt-oss-20b",                         # 200K/day
-    "qwen/qwen3-32b",                             # 500K/day
-    "meta-llama/llama-4-scout-17b-16e-instruct",  # 500K/day
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
 ])
 
 # Group 2 — Generator + Senior Dev
 llm_gen = FallbackLLM([
-    "llama-3.3-70b-versatile",                   # 100K/day
-    "openai/gpt-oss-120b",                        # 200K/day
-    "qwen/qwen3-32b",                             # 500K/day
-    "openai/gpt-oss-20b",                         # 200K/day
-    "meta-llama/llama-4-scout-17b-16e-instruct",  # 500K/day
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
 ])
 
-# Group 3 — Reviewer + Apply Change
+# Group 3 — Reviewer + Apply Change (structured output via json_schema)
 llm_reason = FallbackLLM([
-    "openai/gpt-oss-120b",                        # 200K/day
-    "llama-3.3-70b-versatile",                    # 100K/day
-    "qwen/qwen3-32b",                             # 500K/day
-    "openai/gpt-oss-20b",                         # 200K/day
-    "meta-llama/llama-4-scout-17b-16e-instruct",  # 500K/day
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
 ])
 
 # Group 4 — Fast (clarifier, planner, browser QA, evaluator)
 llm_fast = FallbackLLM([
-    "llama-3.1-8b-instant",                       # 500K/day
-    "meta-llama/llama-4-scout-17b-16e-instruct",  # 500K/day
-    "openai/gpt-oss-20b",                         # 200K/day
-    "qwen/qwen3-32b",                             # 500K/day
-    "llama-3.3-70b-versatile",                    # 100K/day
+    "openai/gpt-oss-20b",
+    "openai/gpt-oss-120b",
 ])
 
 # ── Schemas (imported lazily to avoid circular imports) ───────────────────────

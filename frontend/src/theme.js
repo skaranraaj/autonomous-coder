@@ -1,0 +1,22 @@
+// src/theme.js
+export const C = {
+  bg:        "#0a0d14",
+  sidebar:   "#0d1117",
+  surface:   "#111827",
+  surfaceHi: "#1a2332",
+  border:    "#1f2d40",
+  borderHi:  "#2d4260",
+  text:      "#f0f4ff",
+  textMid:   "#8ba3c7",
+  textLow:   "#3d5470",
+  accent:    "#4f8cff",
+  accentDim: "#0d2040",
+  accentGlow:"rgba(79,140,255,0.12)",
+  green:     "#3ecf8e",
+  greenDim:  "#0a2318",
+  amber:     "#f5a623",
+  red:       "#ef4444",
+  purple:    "#9d7bea",
+  cyan:      "#5eead4",
+  orange:    "#fb923c",
+};

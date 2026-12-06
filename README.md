@@ -168,6 +168,11 @@ Open **http://localhost:5173** and give it a prompt.
 `.env.example` holds placeholder names only.
 
 ---
+## Demo
+
+
+https://github.com/user-attachments/assets/4914ba05-681e-4d1f-9a4c-89bf93367a32
+
 
 ## Roadmap
 
